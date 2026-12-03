@@ -1107,17 +1107,23 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
     const int64_t HB = Verifier::handoff_floats(g);
     const bool cyc = cyclic() && !batch_rec_;
     const strata::kernels::LoopVisit* cvis = cyc ? &cyc_visits_[(size_t) cyc_visit_] : nullptr;
+    if (cyc && !cvis->embed && cyc_hand_in_ == nullptr) {   // set_cyclic() wires it; never read a stray hand_in_
+        err = "verify: a cyclic visit has no hand-in buffer";
+        return false;
+    }
     if (cyc ? !cvis->embed : lb_ > 0) {
-        const float* hin = hand_in_ + (size_t) hrow0 * HB;   // the group's rows: [R][bo][inj] contiguous
+        // a cyclic visit reads the hand-in buffer set_cyclic() wired (its own member: set_stage() overwrites hand_in_)
+        const float* hin = (cyc ? cyc_hand_in_ : hand_in_) + (size_t) hrow0 * HB;   // the group's rows: [R][bo][inj]
+        copy_from_mapped(R_, hin, (int64_t) T * HC * N, cs);
+        copy_from_mapped(bo_, hin + (size_t) T * HC * N, (int64_t) T * N, cs);
+        copy_from_mapped(inj2_, hin + (size_t) T * (HC + 1) * N, (int64_t) T * HC, cs);
         // a cyclic visit on a later pass: the previous pass's core output - the residual itself on the wrap into the
-        // core's first stage, else relayed after the hand-off (the workspace entry overwrites R, so never an alias)
+        // core's first stage (the rows uploaded just above), else relayed after the hand-off (the workspace entry
+        // overwrites R, so never an alias)
         if (cyc && cvis->mprev_in == 1)
             cs->memcpy(R_mprev_, R_, (size_t) T * HC * N * sizeof(float));
         else if (cyc && cvis->mprev_in == 2)
             copy_from_mapped(R_mprev_, hin + (size_t) T * HB, (int64_t) T * HC * N, cs);
-        copy_from_mapped(R_, hin, (int64_t) T * HC * N, cs);
-        copy_from_mapped(bo_, hin + (size_t) T * HC * N, (int64_t) T * N, cs);
-        copy_from_mapped(inj2_, hin + (size_t) T * (HC + 1) * N, (int64_t) T * HC, cs);
     } else if (const NativeEmbed* ne = native_embed()) {       // plan v0.3 P6: the GGUF-form table
         ne->gather_dev(tok_, T, emb_, cs);
         broadcast_streams(emb_, R_, N, (int) HC, T, cs);

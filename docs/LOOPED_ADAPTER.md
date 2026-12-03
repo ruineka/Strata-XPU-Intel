@@ -111,6 +111,25 @@ Decode gains about a quarter over one card. Prompt reading is at one card's spee
 
 On RAM-offloaded MoE, one large chunk per visit beats smaller chunks with more overlap: each visit streams its layers' missing experts once per chunk, and that streaming sets most of a chunk's cost. A deeper overlap of the two cards' visits was tried and kept the output byte for byte, but it read the 17.3K-token prompt at 1843-2069 tok/s against 2077-2149 tok/s for the default (2× RTX 3090, GPU 2 and 3, `--layer-split 24`, `T=2`, other jobs on the host), and 4352-token chunks fell to about 1500-1640 tok/s (GPU 0 and 2), so neither ships. Decode stays at 98-101 tok/s (the table above).
 
+### Intel GPUs (SYCL port, 4x Arc Pro B60)
+
+The SYCL port runs the same cyclic split, one card per stage. Two things are specific to this backend:
+
+- **Eager windows are required.** `STRATA_VERIFY_EAGER=1` makes each window a plain sequence of queue submissions instead of a captured graph. On this backend the graph replay path can return junk (blank text, or token 0 for every row), so the launcher wrapper (`fixargs`) sets it for the profile.
+- **The adapter's weights are uploaded per device.** `loop_adapter_replicate()` uploads the loaded `ckpt_final.safetensors` weights for the device the current stage runs on. A single shared allocation is *not* shared across USM devices: the other stages' kernels fault every page over PCIe (measured: 0.9 s per pass-1 layer on stage 1, 14 s on stage 2, and torn mixer scratch that read back as `!!!!!!`), which is why the per-device stores in `current_store()` exist.
+
+With `--gpu 0,1,2,3 --layer-split auto` the cut lands at 12/24/36 and the core `[16,32)` is split over stages 1-3. One `T=2` window then visits: `0-11`, `12-23`, `24-31`, `16-23` (pass 1), `24-31 + 32-35`, `36-47` (the head). The hand-off between visits is a host-mapped row block (residual, pending write, inject) that the next stage uploads before its window; a visit on a later pass also receives the core's `m_prev`.
+
+Measured on 4x Arc Pro B60 (190-200 W each), UD-Q3_K_XL experts + Q8_0 engram pack, `--kv int8`, one 1,733-token prompt, 50 new tokens, greedy:
+
+| Setup | Prompt (tok/s) | Decode (tok/s) |
+|---|---|---|
+| T=1 (no adapter) | 576 | 39.3 |
+| T=2 `--layer-split auto` (12/24/36, cyclic) | 362 | 25.3 |
+| T=3 | 225 | 18.4 |
+
+Longer windows, `--rope-scaling yarn --rope-scale 2`, `T=2`: 24.6K tokens read at 610 tok/s (128K window), 49.1K at 646 tok/s (256K window), 98.1K at 655 tok/s (512K window), decode 23.6-25.3 tok/s. `T=3` at 24.6K reads at 362-365 tok/s. Needle recall (three codes at 10/50/90% depth) came back 3/3 at every window and length tried, 32K through 512K; at `T=3` one 24.6K-token run dropped the codes and the repeat passed.
+
 ## Credits
 
 - Recurrent core architecture inspired by [`jasontitus/loopedqwen`](https://github.com/jasontitus/loopedqwen) (MIT).

@@ -7199,6 +7199,7 @@ int main(int argc, char **argv) try {
             (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
             std::fprintf(stderr, "strata serve: needs --spec T and --prefill CHUNK (and a fillable "
                                  "--expert-cache; the graphed hit path additionally needs --expert-profile P)\n");
+            std::fprintf(stderr, "strata serve DIAG: spec=%d prefill_chunk=%lld prefill_auto=%d graph_hits=%d d_res=%p host_res=%zu\n", o.spec, (long long) o.prefill_chunk, (int) o.prefill_auto, (int) graph_hits, (void*) thits.d_res, host_res.size());
             return 2;
         }
         // STRATA_VOLTA_BUILD backport (see docs/ and ninfer-flash-next-v100-backport): --mtp is optional here,
@@ -7511,6 +7512,29 @@ int main(int argc, char **argv) try {
         // `--prefill auto` split could stop at start with "device buffers for a chunk of 2048 tokens do not fit".  A
         // chunk that does not fit is tried again one size smaller, down to 512 tokens (a smaller chunk only reads slower).
         auto init_prompt_paths = [&]() -> int {   // 0: ready; 1: failed (err set); 2: failed with "do not fit"
+            // --loop-adapter with a stage boundary inside the recurrent core: the paths read a chunk's visits in
+            // turn (a cyclic layer split) instead of handing the rows down once, so a stage boundary inside the
+            // core carries the core anchor and m_prev on with them (Prefill::set_cyclic / run_cyclic)
+            if (multi_gpu && !stages.empty()) {
+                std::vector<int64_t> sbeg{0};
+                sbeg.insert(sbeg.end(), split_at.begin(), split_at.end());
+                if (strata::kernels::loop_split_cyclic(sbeg)) {
+                    std::vector<strata::prefill::Prefill*> paths{&sp};
+                    for (size_t i = 0; i < stages.size(); ++i) {
+                        GpuStage& st = *stages[i];
+                        st.sp.set_stage(st.lb, i + 1 < stages.size() ? st.le : -1,
+                                        i + 1 < stages.size() ? &stages[i + 1]->sp : nullptr);
+                        paths.push_back(&st.sp);
+                    }
+                    sp.set_stage(0, split_at[0], &stages[0]->sp);
+                    strata::prefill::Prefill::set_cyclic(paths, sbeg, g);
+                    const auto itin = strata::kernels::build_loop_itinerary(g.n_layers, g.qsa_interval, sbeg);
+                    std::fprintf(stderr, "strata serve: layer split: the cut is inside the looped core [%d,%d): each prompt "
+                                         "chunk visits the stages in turn (%zu visits)\n",
+                                 (int) strata::kernels::loop_adapter().core_start,
+                                 (int) strata::kernels::loop_adapter().core_end, itin.size());
+                }
+            }
             for (size_t i = 0; i < stages.size(); ++i) {
                 GpuStage& st = *stages[i];
                 st.sp.set_stage(st.lb, i + 1 < stages.size() ? st.le : -1, i + 1 < stages.size() ? &stages[i + 1]->sp : nullptr);

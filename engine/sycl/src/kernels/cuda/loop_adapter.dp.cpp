@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -332,13 +333,12 @@ struct LoopAdapterStore {
 LoopAdapter g_pub;
 bool g_per_pass_cond = true;
 LoopAdapterStore g_stores[kMaxDevices];
-
-int dev_index(const sycl::queue& q) {
-    const auto devs = sycl::device::get_devices(sycl::info::device_type::gpu);
-    for (size_t i = 0; i < devs.size(); ++i)
-        if (devs[i] == q.get_device()) return (int) i;
-    return 0;
-}
+// SYCL port, the layer split: one store PER DEVICE (the CUDA twin's current_store()), uploaded by
+// loop_adapter_replicate() once per stage under that stage's device.  A device allocation belongs to its device -
+// a single shared store made every other stage's kernels fault its pages in over PCIe (~3 ms a fault: 0.9 s a pass>=1
+// layer on one stage, 14 s on the next) and the mixer/LoRA scratch they wrote there came back torn ("!!!!" answers).
+std::map<std::string, HostTensor> g_host_tensors;   // kept for the per-device uploads (replicate, first use)
+std::mutex g_store_mutex;
 
 // ================================ SYCL KERNELS ================================
 // Every reduction kernel follows the CUDA launch shape: one work-group of 256 per row,
@@ -829,13 +829,34 @@ bool upload_to_store(LoopAdapterStore& st, int dev, sycl::queue* q,
     return true;
 }
 
+int store_index() {
+    const unsigned d = dpct::get_current_device_id();
+    return d < (unsigned) kMaxDevices ? (int) d : 0;
+}
+
+// The store of the calling thread's device, uploaded on first use when replicate() never ran for it.
+LoopAdapterStore& current_store() {
+    const int dev = store_index();
+    LoopAdapterStore& st = g_stores[(size_t) dev];
+    if (st.ready || !g_pub.is_loaded || g_host_tensors.empty()) return st;
+    std::lock_guard<std::mutex> lk(g_store_mutex);
+    if (st.ready) return st;
+    std::string e;
+    if (!upload_to_store(st, dev, &dpct::get_in_order_queue(), g_host_tensors, g_pub, g_per_pass_cond, e)) {
+        std::fprintf(stderr, "loop_adapter: device %d's store: %s\n", dev, e.c_str());
+    } else {
+        dpct::get_in_order_queue().wait();
+    }
+    return st;
+}
+
 }  // namespace
 
 const LoopAdapter& loop_adapter() { return g_pub; }
 
 const LoopLoraPair* LoopAdapter::lora(int pass, int64_t layer, LoopTarget target) const {
     if (!loaded()) return nullptr;
-    const LoopAdapterStore& st = g_stores[0];
+    const LoopAdapterStore& st = current_store();
     if (!st.ready) return nullptr;
     const int ti = (int) target;
     if (ti < 0 || ti >= (int) LoopTarget::kCount) return nullptr;
@@ -856,6 +877,7 @@ const LoopLoraPair* LoopAdapter::lora(int pass, int64_t layer, LoopTarget target
 
 void loop_adapter_free() {
     for (int d = 0; d < kMaxDevices; ++d) g_stores[d].reset();
+    g_host_tensors.clear();
     g_pub = LoopAdapter{};
 }
 
@@ -934,10 +956,11 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
 
     std::map<std::string, HostTensor> tensors;
     if (!load_safetensors_cpu(safetensors_path, tensors, err)) return false;
+    g_host_tensors = tensors;   // kept: each stage's device gets its own store (loop_adapter_replicate)
 
     sycl::queue& q = dpct::get_in_order_queue();
-    const int dev = dev_index(q);
-    if (!upload_to_store(g_stores[dev], dev, &q, tensors, cfg, per_pass_cond, err)) return false;
+    const int dev = store_index();
+    if (!upload_to_store(g_stores[dev], dev, &q, g_host_tensors, cfg, per_pass_cond, err)) return false;
     q.wait();
 
     cfg.is_loaded = true;
@@ -953,9 +976,21 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
 }
 
 bool loop_adapter_replicate(std::string& err) {
-    (void) err;
-    // SYCL USM is shared across the context's devices (unlike CUDA device pointers), so the one
-    // store uploaded by loop_adapter_load is readable from every stage's queue. No-op.
+    // The CUDA twin uploads the store to the CURRENT device; generate.cpp calls this once per stage inside that
+    // stage's OnDevice scope.  The cards cannot share one device allocation (see g_stores above).
+    if (!g_pub.is_loaded) return true;
+    const int dev = store_index();
+    LoopAdapterStore& st = g_stores[(size_t) dev];
+    if (st.ready) return true;
+    if (g_host_tensors.empty()) {
+        err = "loop_adapter: the adapter's host tensors were not kept for replication";
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(g_store_mutex);
+    if (st.ready) return true;
+    if (!upload_to_store(st, dev, &dpct::get_in_order_queue(), g_host_tensors, g_pub, g_per_pass_cond, err))
+        return false;
+    dpct::get_in_order_queue().wait();
     return true;
 }
 
@@ -1180,7 +1215,7 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
     const LoopAdapter& la = g_pub;
     if (!la.loaded() || n_tok <= 0) return;
     sycl::queue* cs = strata::q_of(stream);
-    LoopAdapterStore& st = g_stores[0];
+    LoopAdapterStore& st = current_store();
     if (!st.ready) return;
     const int hc_dim = (int) la.hc_dim;
     const int n_embd = (int) la.n_embd;
@@ -1207,7 +1242,7 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
     const LoopAdapter& la = g_pub;
     if (!la.loaded() || n_tok <= 0) return;
     sycl::queue* cs = strata::q_of(stream);
-    LoopAdapterStore& st = g_stores[0];
+    LoopAdapterStore& st = current_store();
     if (!st.ready) return;
     const auto& mx = st.mixers[(size_t) core_step];
     const int hc_dim = (int) la.hc_dim;
@@ -1233,7 +1268,7 @@ void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64
     const LoopLoraPair* lp = g_pub.lora(pass, layer, target);
     if (!lp || n_tok <= 0) return;
     sycl::queue* cs = strata::q_of(stream);
-    LoopAdapterStore& st = g_stores[0];
+    LoopAdapterStore& st = current_store();
     const bool is_sh =
         (target == LoopTarget::kShGate || target == LoopTarget::kShUp || target == LoopTarget::kShDown);
     float* tmp = is_sh ? st.d_sh_lora_tmp : st.d_lora_tmp;
@@ -1252,7 +1287,7 @@ void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int 
     const LoopLoraPair* lp = g_pub.lora(pass, layer, target);
     if (!lp || n_tok <= 0) return;
     sycl::queue* cs = strata::q_of(stream);
-    LoopAdapterStore& st = g_stores[0];
+    LoopAdapterStore& st = current_store();
     const bool is_sh =
         (target == LoopTarget::kShGate || target == LoopTarget::kShUp || target == LoopTarget::kShDown);
     float* tmp = is_sh ? st.d_sh_lora_tmp : st.d_lora_tmp;

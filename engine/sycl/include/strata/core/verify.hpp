@@ -153,7 +153,7 @@ public:
                     const std::vector<CycHop>* hops) {
         cyc_visits_ = std::move(visits);
         cyc_out_ = std::move(hand_out);
-        hand_in_ = hand_in;
+        cyc_hand_in_ = hand_in;   // its own member: set_stage() (called after this) must not clobber it
         cyc_hops_ = hops;
         cyc_graphs_.assign(cyc_visits_.size(), CycGraphs{});
         cyc_loaded_ = 0;
@@ -412,6 +412,7 @@ private:
     unsigned long long* slot_off_d_ = nullptr;   ///< E-6: the slot offsets on the device
     int64_t lb_ = 0, le_ = -1;           ///< set_stage: the layers this verifier runs (-1: to the last)
     const float* hand_in_ = nullptr;
+    const float* cyc_hand_in_ = nullptr;   // set_cyclic: the shared hand-in buffer read by every visit but the first
     float* hand_out_ = nullptr;
     Verifier* next_ = nullptr;
     void* next_user_ = nullptr;
